@@ -102,12 +102,13 @@
     "leaderboardRows", "leaderboardEmpty", "emptyTitle", "emptyText", "leaderboardError", "updatedAt", "refreshButton",
     "studentSearch", "studentId", "studentPassword", "predictionFile", "dropZone", "fileName", "fileHint",
     "clearFile", "submissionForm", "submitButton", "formMessage", "uploadStatus", "uploadStatusText", "historyButton",
-    "historyList", "historyHint", "historyError"
+    "historyList", "historyHint", "historyError", "submissionDeadline", "submissionDescription"
   ].map(id => [id, byId(id)]));
 
   const state = {
     apiBase: "", config: null, configError: null, rows: [], boardLoaded: false,
     file: null, uploading: false, publicBusy: false, privateBusy: false,
+    closed: false, deadlineTimer: null,
     credentials: null, history: [], generation: 0, disposed: false,
     controllers: new Set(), timer: null, lastBoard: 0, lastPrivate: 0, privateFailures: 0,
     storagePrefix: "ai2-term-project:v1:"
@@ -156,9 +157,19 @@
   function responseMessage(status, payload) {
     const raw = typeof payload?.error === "string" ? payload.error : payload?.error?.message || payload?.detail || "";
     const text = typeof raw === "string" ? raw.toLowerCase() : "";
+    if (status === 410 && payload?.code === "submissions_closed") return "결과 제출이 마감되었습니다.";
     if (status === 401 || status === 403) return "학번과 비밀번호를 확인하시기 바랍니다.";
     if (status === 413) return "제출 가능한 파일 크기를 초과했습니다.";
-    if (status === 429 || status === 503) return "접수 요청 초과 · 잠시 후 다시 시도해 주세요.";
+    if (status === 503 && text.includes("저장 공간 부족")) {
+      return "채점 서버의 저장 공간이 부족해 접수되지 않았습니다. 복구 안내 후 다시 제출해 주세요.";
+    }
+    if (status === 503 && text.includes("대기열")) {
+      return "채점 대기열이 가득 찼습니다. 잠시 후 다시 제출해 주세요.";
+    }
+    if (status === 429 || (status === 503 && text.includes("접수 요청 초과"))) {
+      return "동시 접수 요청이 많습니다. 잠시 후 다시 시도해 주세요.";
+    }
+    if (status === 503) return "채점 서버가 일시적으로 응답할 수 없습니다. 잠시 후 다시 시도해 주세요.";
     if (status === 404) return "조회된 기록 없음 · 학번을 확인해 주세요.";
     if (status === 400 || status === 422) {
       if (/student|학번/.test(text)) return "학번은 숫자 6–12자리로 입력해 주세요.";
@@ -177,6 +188,7 @@
       let payload;
       try { payload = await response.json(); }
       catch (_) { throw Object.assign(new Error("Invalid response"), { userMessage: "채점 서버 응답 오류 · 관리자에게 문의해 주세요." }); }
+      if (response.status === 410 && payload?.code === "submissions_closed") closeSubmissions();
       if (!response.ok) throw Object.assign(new Error("Request failed"), { status: response.status, userMessage: responseMessage(response.status, payload) });
       return payload;
     } finally {
@@ -191,6 +203,38 @@
     ui.connectionText.textContent = ok ? "채점 서버 연결됨" : "연결 확인 필요";
   }
 
+  function closeSubmissions() {
+    if (state.closed) return;
+    state.closed = true;
+    clearTimeout(state.deadlineTimer);
+    ui.submitButton.disabled = true;
+    ui.submitButton.textContent = "제출 마감";
+    ui.predictionFile.disabled = true;
+    ui.predictionFile.closest(".file-field").hidden = true;
+    ui.submissionForm.querySelector(".submit-footnote").hidden = true;
+    ui.submissionDescription.hidden = true;
+    showMessage(ui.formMessage, "");
+    showMessage(ui.submissionDeadline, "결과 제출이 마감되었습니다.");
+  }
+
+  function syncSubmissionWindow(data) {
+    if (state.closed || !data.submission_deadline) return;
+    const deadline = Date.parse(data.submission_deadline);
+    const remaining = deadline - Date.parse(data.server_time);
+    if (data.submissions_open === false || remaining <= 0) {
+      closeSubmissions();
+      return;
+    }
+    if (!Number.isFinite(remaining)) return;
+    const when = new Intl.DateTimeFormat("ko-KR", {
+      timeZone: "Asia/Seoul", month: "long", day: "numeric",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+    }).format(deadline);
+    showMessage(ui.submissionDeadline, `${when} (한국 시간) 마감 · 업로드 완료 기준`);
+    clearTimeout(state.deadlineTimer);
+    if (remaining <= 2147483647) state.deadlineTimer = window.setTimeout(closeSubmissions, remaining);
+  }
+
   async function loadConfig() {
     const config = await request("/api/config");
     if (!config || typeof config.auth_required !== "boolean" || !Array.isArray(config.categories) || !Array.isArray(config.test_images)) {
@@ -198,7 +242,8 @@
     }
     state.config = config;
     updateFileLabel();
-    ui.submitButton.disabled = state.uploading;
+    syncSubmissionWindow(config);
+    ui.submitButton.disabled = state.uploading || state.closed;
   }
 
   function renderBoard() {
@@ -234,6 +279,7 @@
       if (!state.config) await loadConfig();
       const data = await request("/api/leaderboard");
       if (!Array.isArray(data.rows) || !data.queue) throw new Error("Invalid leaderboard");
+      syncSubmissionWindow(data);
       state.rows = data.rows;
       state.boardLoaded = true;
       renderBoard();
@@ -397,7 +443,7 @@
   }
 
   function selectFile(file) {
-    if (state.uploading) return;
+    if (state.uploading || state.closed) return;
     const problem = fileIssue(file, state.config);
     if (problem) {
       state.file = null;
@@ -412,8 +458,8 @@
 
   function setUploading(uploading, message = "파일 확인 중") {
     state.uploading = uploading;
-    ui.submitButton.disabled = uploading || !state.config;
-    ui.predictionFile.disabled = uploading;
+    ui.submitButton.disabled = uploading || state.closed || !state.config;
+    ui.predictionFile.disabled = uploading || state.closed;
     ui.clearFile.disabled = uploading;
     ui.studentId.disabled = uploading;
     ui.studentPassword.disabled = uploading;
@@ -424,7 +470,7 @@
 
   async function submit(event) {
     event.preventDefault();
-    if (state.uploading) return;
+    if (state.uploading || state.closed) return;
     showMessage(ui.formMessage, "");
     if (!state.config) {
       showMessage(ui.formMessage, "채점 서버 연결 확인 필요", true);
@@ -447,6 +493,7 @@
         throw Object.assign(new Error("Too many predictions"), { userMessage: `파일당 최대 ${state.config.max_predictions.toLocaleString("ko-KR")}개까지 제출 가능합니다.` });
       }
       predictions = null;
+      if (state.closed) return;
       const body = new FormData();
       body.append("student_id", credentials.studentId);
       body.append("password", credentials.password);
@@ -467,7 +514,7 @@
       void refreshPrivate();
       void refreshPublic();
     } catch (error) {
-      if (!state.disposed) {
+      if (!state.disposed && error.status !== 410) {
         const uncertain = sent && !error.status;
         showMessage(ui.formMessage, errorMessage(error) + (uncertain ? " 접수 여부는 내 제출 기록에서 확인해 주세요." : ""), true);
         if (uncertain) void refreshPrivate();
@@ -517,14 +564,14 @@
   });
   for (const eventName of ["dragenter", "dragover"]) ui.dropZone.addEventListener(eventName, event => {
     event.preventDefault();
-    if (!state.uploading) ui.dropZone.classList.add("dragging");
+    if (!state.uploading && !state.closed) ui.dropZone.classList.add("dragging");
   });
   for (const eventName of ["dragleave", "drop"]) ui.dropZone.addEventListener(eventName, event => {
     event.preventDefault();
     ui.dropZone.classList.remove("dragging");
   });
   ui.dropZone.addEventListener("drop", event => {
-    if (state.uploading) return;
+    if (state.uploading || state.closed) return;
     const files = event.dataTransfer?.files;
     if (files?.length !== 1) { showMessage(ui.formMessage, "한 번에 JSON 파일 하나만 선택해 주세요.", true); return; }
     selectFile(files[0]);
